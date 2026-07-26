@@ -49,7 +49,7 @@
     <Compile Include="NvdaController.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="FsiExtensionPackage.cs" />
-    <Compile Include="Uchiha.cs" />
+    <Compile Include="NativeLibraryLoader.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="source.extension.vsixmanifest">

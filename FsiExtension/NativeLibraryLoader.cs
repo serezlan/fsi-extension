@@ -17,7 +17,6 @@ internal static class NativeLibraryLoader
 
         string extensionFolder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         string dllPath = Path.Combine(extensionFolder, "nvdaControllerClient.dll" );
-            Log.Debug($"Loading NVDA from {dllPath}");
 
         IntPtr handle = LoadLibrary(dllPath);
         if (handle == IntPtr.Zero)

@@ -1,15 +1,12 @@
 ﻿using Microsoft.VisualStudio;
-        using Microsoft.VisualStudio.ComponentModelHost;
+using Microsoft.VisualStudio.ComponentModelHost;
 using Microsoft.VisualStudio.Editor;
-using Microsoft.VisualStudio.InteractiveWindow.Shell;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Text;
-using Microsoft.VisualStudio.Text.Editor;
 using Microsoft.VisualStudio.TextManager.Interop;
 using Serilog;
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -21,11 +18,11 @@ namespace FsiOutputCapture
 {
 
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
-    [Guid("cc91d0e8-026e-447b-8f1e-41204501f484")]
+    [Guid(PackageGuidString)]
     [ProvideAutoLoad(VSConstants.UICONTEXT.SolutionExists_string, PackageAutoLoadFlags.BackgroundLoad)]
-    public sealed class FsiOutputCapturePackage : AsyncPackage
+    public sealed class FsiOutputCapturePackage : AsyncPackage, IVsWindowFrameEvents
     {
-        public const string PackageGuidString = "REPLACE-WITH-YOUR-GUID";
+        public const string PackageGuidString = "cc91d0e8-026e-447b-8f1e-41204501f484";
 
         static FsiOutputCapturePackage()
         {
@@ -50,57 +47,69 @@ namespace FsiOutputCapture
         private static extern int nvdaController_speakText(string text);
 
         private ITextBuffer _hookedBuffer;
-        private Timer _pollTimer;
+        private uint _frameEventsCookie;
+        private IVsUIShell7 _uiShell7;
 
         protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
         {
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-            try
+
+            InitializeLogging();
+            Log.Information("FsiOutputCapture package initializing.");
+            NativeLibraryLoader.EnsureNvdaClientLoaded();
+
+            // FSI's window is created lazily (only once the user opens it). Rather than
+            // polling, subscribe to frame-creation events and hook it the moment it appears.
+            _uiShell7 = (IVsUIShell7)GetService(typeof(SVsUIShell));
+            if (_uiShell7 != null)
             {
-                InitializeLogging();
-                Log.Information("FsiOutputCapture package initializing.");
-                NativeLibraryLoader.EnsureNvdaClientLoaded();
-                int result = nvdaController_speakText("Edhoari setiyoso");
-            }
-            catch (Exception ex)
-            {
-                const string filePath = @"C:\temp\alpha.txt";
-                if (File.Exists(filePath))
-                    File.Delete(filePath);
-
-                var sb = new System.Text.StringBuilder();
-                sb.AppendLine(System.Reflection.Assembly.GetExecutingAssembly().Location);
-                sb.Append(ex.ToString());
-
-                File.WriteAllText(filePath, sb.ToString());
-                throw;
-
+                _frameEventsCookie = _uiShell7.AdviseWindowFrameEvents(this);
             }
 
-
-            // FSI's window is created lazily (only once the user opens it),
-            // so we poll lightly until we find it, then stop polling once hooked.
-            _pollTimer = new Timer(_ =>
-            {
-                JoinableTaskFactory.Run(async () =>
-                {
-                    await JoinableTaskFactory.SwitchToMainThreadAsync();
-                    TryHookFsiWindow();
-
-                });
-            }, null, TimeSpan.Zero, TimeSpan.FromSeconds(2));
+            // Covers the case where FSI's window frame already exists by the time our
+            // package loads (e.g. it was left open from a previous session).
+            TryHookExistingFsiWindow();
         }
+
+        void IVsWindowFrameEvents.OnFrameCreated(IVsWindowFrame frame)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            TryHookFrame(frame);
+        }
+
+        void IVsWindowFrameEvents.OnFrameDestroyed(IVsWindowFrame frame) { }
+
+        void IVsWindowFrameEvents.OnFrameIsVisibleChanged(IVsWindowFrame frame, bool newIsVisible)
+        {
+            // DocView may not have been populated yet when OnFrameCreated fired;
+            // becoming visible is a good second chance to grab it.
+            if (newIsVisible && _hookedBuffer == null)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                TryHookFrame(frame);
+            }
+        }
+
+        void IVsWindowFrameEvents.OnFrameIsOnScreenChanged(IVsWindowFrame frame, bool newIsOnScreen)
+        {
+            if (newIsOnScreen && _hookedBuffer == null)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                TryHookFrame(frame);
+            }
+        }
+
+        void IVsWindowFrameEvents.OnActiveFrameChanged(IVsWindowFrame oldFrame, IVsWindowFrame newFrame) { }
 
         private static void InitializeLogging()
         {
             string logDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Path.GetTempPath(),
                 "FsiOutputCapture", "logs");
-            logDir = @"C:\temp\log";
             Directory.CreateDirectory(logDir);
 
             Log.Logger = new LoggerConfiguration()
-                .MinimumLevel.Debug()
+                .MinimumLevel.Information()
                 .WriteTo.File(
                     Path.Combine(logDir, "fsi-capture-.log"),
                     rollingInterval: RollingInterval.Day,
@@ -109,7 +118,7 @@ namespace FsiOutputCapture
                 .CreateLogger();
         }
 
-        private void TryHookFsiWindow()
+        private void TryHookExistingFsiWindow()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (_hookedBuffer != null) return;
@@ -122,59 +131,71 @@ namespace FsiOutputCapture
 
             while (enumFrames.Next(1, frames, out uint fetched) == 0 && fetched == 1)
             {
-                var frame = frames[0];
-                frame.GetProperty((int)__VSFPROPID.VSFPROPID_Caption, out object captionObj);
-                string caption = captionObj as string ?? string.Empty;
-                if (!caption.StartsWith("F# Interactive", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                frame.GetProperty((int)__VSFPROPID.VSFPROPID_DocView, out object docView);
-                if (docView == null) break;
-
-                var type = docView.GetType();
-                var textViewField = type
-                    .GetFields(BindingFlags.NonPublic | BindingFlags.Instance)
-                    .FirstOrDefault(f => typeof(IVsTextView).IsAssignableFrom(f.FieldType));
-
-                if (textViewField == null)
-                {
-                    Log.Warning("No IVsTextView-typed field found on {Type}.", type.FullName);
+                if (TryHookFrame(frames[0]))
                     break;
-                }
-
-                var vsTextView = textViewField.GetValue(docView) as IVsTextView;
-                if (vsTextView == null)
-                {
-                    Log.Warning("IVsTextView field '{Field}' was null (window may not be fully initialized yet).", textViewField.Name);
-                    break;
-                }
-
-                var componentModel = (IComponentModel)GetService(typeof(SComponentModel));
-                var editorAdapters = componentModel.GetService<IVsEditorAdaptersFactoryService>();
-                var wpfTextView = editorAdapters.GetWpfTextView(vsTextView);
-
-                if (wpfTextView != null)
-                {
-                    _hookedBuffer = wpfTextView.TextBuffer;
-                    _hookedBuffer.Changed += OnOutputBufferChanged;
-                    Log.Information("Hooked FSI buffer via reflection (field '{Field}').", textViewField.Name);
-                }
-                else
-                {
-                    Log.Warning("GetWpfTextView returned null for the reflected IVsTextView.");
-                }
-
-                break;
             }
         }
-        
+
+        /// <summary>
+        /// Checks whether the given frame is the F# Interactive window and, if so,
+        /// hooks its text buffer. Returns true once a buffer is hooked (or already was).
+        /// </summary>
+        private bool TryHookFrame(IVsWindowFrame frame)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (_hookedBuffer != null) return true;
+
+            frame.GetProperty((int)__VSFPROPID.VSFPROPID_Caption, out object captionObj);
+            string caption = captionObj as string ?? string.Empty;
+            if (!caption.StartsWith("F# Interactive", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            frame.GetProperty((int)__VSFPROPID.VSFPROPID_DocView, out object docView);
+            if (docView == null) return false;
+
+            var type = docView.GetType();
+            var textViewField = type
+                .GetFields(BindingFlags.NonPublic | BindingFlags.Instance)
+                .FirstOrDefault(f => typeof(IVsTextView).IsAssignableFrom(f.FieldType));
+
+            if (textViewField == null)
+            {
+                Log.Warning("No IVsTextView-typed field found on {Type}.", type.FullName);
+                return false;
+            }
+
+            var vsTextView = textViewField.GetValue(docView) as IVsTextView;
+            if (vsTextView == null)
+            {
+                Log.Warning("IVsTextView field '{Field}' was null (window may not be fully initialized yet).", textViewField.Name);
+                return false;
+            }
+
+            var componentModel = (IComponentModel)GetService(typeof(SComponentModel));
+            var editorAdapters = componentModel.GetService<IVsEditorAdaptersFactoryService>();
+            var wpfTextView = editorAdapters.GetWpfTextView(vsTextView);
+
+            if (wpfTextView != null)
+            {
+                _hookedBuffer = wpfTextView.TextBuffer;
+                _hookedBuffer.Changed += OnOutputBufferChanged;
+                Log.Information("Hooked FSI buffer via reflection (field '{Field}').", textViewField.Name);
+                return true;
+            }
+
+            Log.Warning("GetWpfTextView returned null for the reflected IVsTextView.");
+            return false;
+        }
+
         private void OnOutputBufferChanged(object sender, TextContentChangedEventArgs e)
         {
             foreach (var change in e.Changes)
             {
                 if (!string.IsNullOrEmpty(change.NewText))
-                    Log.Information("[FSI OUTPUT] " + change.NewText);
-                nvdaController_speakText(change.NewText);
+                {
+                    Log.Debug("[FSI OUTPUT] " + change.NewText);
+                    nvdaController_speakText(change.NewText);
+                }
             }
         }
 
@@ -182,7 +203,11 @@ namespace FsiOutputCapture
         {
             if (disposing)
             {
-                _pollTimer?.Dispose();
+                if (_uiShell7 != null && _frameEventsCookie != 0)
+                {
+                    ThreadHelper.ThrowIfNotOnUIThread();
+                    _uiShell7.UnadviseWindowFrameEvents(_frameEventsCookie);
+                }
                 if (_hookedBuffer != null)
                     _hookedBuffer.Changed -= OnOutputBufferChanged;
             }
