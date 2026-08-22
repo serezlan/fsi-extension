@@ -4,7 +4,7 @@
     <Platform Name="arm64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="FsiExtension/FsiExtension.csproj">
+  <Project Path="FsiExtension/FsiExtension.csproj" Id="32117871-a733-4c27-a3a0-285e78ea31d0">
     <Platform Solution="*|arm64" Project="arm64" />
     <Platform Solution="*|x86" Project="x86" />
   </Project>
